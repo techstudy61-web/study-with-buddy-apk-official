@@ -1,24 +1,35 @@
 package com.asmdynamic.studywithbuddy
 
+import android.animation.ValueAnimator
 import android.content.Context
 import android.content.Intent
 import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
+import android.text.TextUtils
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
+import android.view.animation.DecelerateInterpolator
 import android.widget.Button
+import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
+import org.json.JSONObject
 import kotlin.math.abs
+import kotlin.math.ceil
+import kotlin.math.max
 
 class SwbOverlayManager(private val context: Context) {
+
+    var onOverlayClosed: (() -> Unit)? = null
+    var onOverlayCommand: ((String) -> Unit)? = null
 
     private val windowManager = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -26,10 +37,45 @@ class SwbOverlayManager(private val context: Context) {
     private var timerRootView: LinearLayout? = null
     private var timerParams: WindowManager.LayoutParams? = null
     private var timerTitleView: TextView? = null
+    private var timerBadgeView: TextView? = null
     private var timerClockView: TextView? = null
+    private var timerSubView: TextView? = null
     private var timerDotView: View? = null
+    private var progressFillView: View? = null
+    private var progressTrackView: FrameLayout? = null
+    private var controlsRowView: LinearLayout? = null
+    private var pauseBtnView: TextView? = null
+
+    private var snapAnimator: ValueAnimator? = null
+    private var controlsExpanded: Boolean = false
+
+    // Live OS-level widget state (keeps ticking even when WebView is backgrounded)
+    private var widgetKind: String = "timer"
+    private var widgetSubject: String = "Deep Focus"
+    private var widgetAccentHex: String = "#10B981"
+    private var widgetIsRunning: Boolean = true
+    private var widgetStrictMode: Boolean = false
+    private var widgetXpMultiplier: Int = 1
+    private var widgetMode: String = "focus"
+    private var widgetEndsAtMs: Long? = null
+    private var widgetRemainingSec: Long = 1500L
+    private var widgetTotalSec: Long = 1500L
+    private var widgetNoteText: String = ""
+    private var widgetSecondaryText: String = ""
+    private var widgetStreakDays: Int = 1
+    private var staticTimeOverride: String? = null
 
     private var roastRootView: LinearLayout? = null
+
+    private val tickRunnable = object : Runnable {
+        override fun run() {
+            if (timerRootView == null) return
+            renderCurrentWidgetState()
+            if (widgetIsRunning && widgetEndsAtMs != null && (widgetKind == "timer" || widgetKind == "countdown")) {
+                mainHandler.postDelayed(this, 1000L)
+            }
+        }
+    }
 
     private fun dp(value: Int): Int {
         return (value * context.resources.displayMetrics.density).toInt()
@@ -43,6 +89,81 @@ class SwbOverlayManager(private val context: Context) {
         }
     }
 
+    private fun overlayWindowType(): Int {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+        } else {
+            @Suppress("DEPRECATION")
+            WindowManager.LayoutParams.TYPE_PHONE
+        }
+    }
+
+    private fun formatClock(seconds: Long): String {
+        val safe = max(0L, seconds)
+        val days = safe / 86400L
+        val hrs = (safe % 86400L) / 3600L
+        val mins = (safe % 3600L) / 60L
+        val secs = safe % 60L
+        return when {
+            days > 0L -> String.format("%dd %02dh %02dm", days, hrs, mins)
+            hrs > 0L -> String.format("%02d:%02d:%02d", hrs, mins, secs)
+            else -> String.format("%02d:%02d", mins, secs)
+        }
+    }
+
+    private fun computeLiveRemainingSec(): Long {
+        val endMs = widgetEndsAtMs
+        return if (widgetIsRunning && endMs != null) {
+            max(0L, ceil((endMs - System.currentTimeMillis()) / 1000.0).toLong())
+        } else {
+            max(0L, widgetRemainingSec)
+        }
+    }
+
+    fun showOrUpdateCustomWidget(payloadJson: String) {
+        mainHandler.post {
+            if (!Settings.canDrawOverlays(context)) return@post
+            try {
+                val obj = JSONObject(payloadJson)
+                staticTimeOverride = null
+                widgetKind = obj.optString("widgetKind", "timer").ifBlank { "timer" }
+                widgetSubject = obj.optString("subject", obj.optString("label", "Deep Focus")).ifBlank { "Deep Focus" }
+                widgetMode = obj.optString("mode", "focus").ifBlank { "focus" }
+                widgetStrictMode = obj.optBoolean("strictMode", false)
+                widgetXpMultiplier = obj.optInt("xpMultiplier", if (widgetStrictMode) 2 else 1)
+                widgetIsRunning = obj.optBoolean("isRunning", true)
+                widgetRemainingSec = max(0L, obj.optLong("remainingSec", 1500L))
+                widgetTotalSec = max(1L, obj.optLong("totalSec", max(1L, widgetRemainingSec)))
+                widgetEndsAtMs = if (!obj.isNull("endsAtMs")) {
+                    val raw = obj.optLong("endsAtMs", -1L)
+                    if (raw > 0L) raw else null
+                } else {
+                    null
+                }
+                widgetNoteText = obj.optString("noteText", "")
+                widgetSecondaryText = obj.optString("secondaryText", "")
+                widgetStreakDays = max(0, obj.optInt("streakDays", 1))
+
+                val fallbackAccent = when {
+                    widgetMode == "break" -> "#F59E0B"
+                    widgetMode == "gym_rest" -> "#A3E635"
+                    widgetStrictMode -> "#D4AF37"
+                    widgetKind == "countdown" -> "#22D3EE"
+                    widgetKind == "note" -> "#A78BFA"
+                    else -> "#10B981"
+                }
+                widgetAccentHex = obj.optString("accentHex", obj.optString("accent", fallbackAccent))
+                    .ifBlank { fallbackAccent }
+            } catch (_: Exception) {
+                // Keep previous safe defaults on malformed JSON
+            }
+
+            ensureFloatingWidgetView()
+            renderCurrentWidgetState()
+            restartTickerIfNeeded()
+        }
+    }
+
     fun showOrUpdateFloatingTimer(
         timeText: String,
         label: String,
@@ -51,106 +172,213 @@ class SwbOverlayManager(private val context: Context) {
     ) {
         mainHandler.post {
             if (!Settings.canDrawOverlays(context)) return@post
-            val accentColor = parseColorSafe(accentHex, Color.parseColor("#22D3EE"))
+            widgetKind = "timer"
+            widgetSubject = label.ifBlank { "Deep Focus" }
+            widgetAccentHex = accentHex.ifBlank { "#10B981" }
+            widgetIsRunning = isRunning
+            widgetEndsAtMs = null
+            staticTimeOverride = timeText.ifBlank { "25:00" }
 
-            if (timerRootView == null) {
-                createFloatingTimerView(timeText, label, accentColor, isRunning)
-            } else {
-                timerTitleView?.text = label.ifBlank { "Focus" }
-                timerClockView?.text = timeText
-                timerClockView?.setTextColor(accentColor)
-                val dotBg = GradientDrawable().apply {
-                    shape = GradientDrawable.OVAL
-                    setColor(if (isRunning) Color.parseColor("#10B981") else Color.parseColor("#F59E0B"))
-                }
-                timerDotView?.background = dotBg
-                val pillBg = GradientDrawable().apply {
-                    cornerRadius = dp(20).toFloat()
-                    setColor(Color.parseColor("#E6020617"))
-                    setStroke(dp(2), accentColor)
-                }
-                timerRootView?.background = pillBg
-            }
+            ensureFloatingWidgetView()
+            renderCurrentWidgetState()
+            mainHandler.removeCallbacks(tickRunnable)
         }
     }
 
-    private fun createFloatingTimerView(
-        timeText: String,
-        label: String,
-        accentColor: Int,
-        isRunning: Boolean
-    ) {
+    private fun restartTickerIfNeeded() {
+        mainHandler.removeCallbacks(tickRunnable)
+        if (timerRootView != null && widgetIsRunning && widgetEndsAtMs != null && (widgetKind == "timer" || widgetKind == "countdown")) {
+            mainHandler.postDelayed(tickRunnable, 1000L)
+        }
+    }
+
+    private fun ensureFloatingWidgetView() {
+        if (timerRootView != null) return
+
+        val accentColor = parseColorSafe(widgetAccentHex, Color.parseColor("#10B981"))
+
         val root = LinearLayout(context).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(12), dp(8), dp(10), dp(8))
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(12), dp(9), dp(12), dp(9))
             background = GradientDrawable().apply {
-                cornerRadius = dp(20).toFloat()
-                setColor(Color.parseColor("#E6020617"))
+                cornerRadius = dp(18).toFloat()
+                setColor(Color.parseColor("#EB06110E"))
                 setStroke(dp(2), accentColor)
             }
-            elevation = dp(10).toFloat()
+            elevation = dp(12).toFloat()
+        }
+
+        // Top Header Row: Glowing dot + Title + Mode/XP Badge + Quick Close
+        val headerRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
         }
 
         val dot = View(context).apply {
-            layoutParams = LinearLayout.LayoutParams(dp(9), dp(9)).apply {
-                marginEnd = dp(8)
+            layoutParams = LinearLayout.LayoutParams(dp(8), dp(8)).apply {
+                marginEnd = dp(7)
             }
             background = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL
-                setColor(if (isRunning) Color.parseColor("#10B981") else Color.parseColor("#F59E0B"))
-            }
-        }
-
-        val textColumn = LinearLayout(context).apply {
-            orientation = LinearLayout.VERTICAL
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply {
-                marginEnd = dp(10)
+                setColor(accentColor)
             }
         }
 
         val titleTv = TextView(context).apply {
-            text = label.ifBlank { "Focus" }
-            textSize = 10f
-            setTextColor(Color.parseColor("#94A3B8"))
+            text = widgetSubject
+            textSize = 10.5f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.parseColor("#CBD5E1"))
             maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = dp(6)
+            }
         }
 
-        val clockTv = TextView(context).apply {
-            text = timeText
-            textSize = 16f
-            typeface = Typeface.MONOSPACE
-            setTypeface(typeface, Typeface.BOLD)
-            setTextColor(accentColor)
+        val badgeTv = TextView(context).apply {
+            text = "FOCUS"
+            textSize = 8.5f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.parseColor("#FEF08A"))
+            setPadding(dp(6), dp(2), dp(6), dp(2))
+            background = GradientDrawable().apply {
+                cornerRadius = dp(99).toFloat()
+                setColor(Color.parseColor("#2A10B981"))
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                marginEnd = dp(6)
+            }
         }
-
-        textColumn.addView(titleTv)
-        textColumn.addView(clockTv)
 
         val closeTv = TextView(context).apply {
             text = "✕"
-            textSize = 13f
-            setTextColor(Color.parseColor("#CBD5E1"))
-            setPadding(dp(6), dp(2), dp(4), dp(2))
-            setOnClickListener { hideFloatingTimer() }
+            textSize = 12f
+            setTextColor(Color.parseColor("#94A3B8"))
+            setPadding(dp(4), dp(1), dp(2), dp(1))
+            setOnClickListener { hideFloatingTimer(notifyClosed = true) }
         }
 
-        root.addView(dot)
-        root.addView(textColumn)
-        root.addView(closeTv)
+        headerRow.addView(dot)
+        headerRow.addView(titleTv)
+        headerRow.addView(badgeTv)
+        headerRow.addView(closeTv)
+
+        // Main Display (Clock / Streak / Note)
+        val clockTv = TextView(context).apply {
+            text = "25:00"
+            textSize = 20f
+            typeface = Typeface.MONOSPACE
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(Color.WHITE)
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.END
+            setPadding(0, dp(3), 0, dp(2))
+        }
+
+        val subTv = TextView(context).apply {
+            text = ""
+            textSize = 9.5f
+            setTextColor(Color.parseColor("#94A3B8"))
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            visibility = View.GONE
+        }
+
+        // Sleek Progress Bar
+        val track = FrameLayout(context).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(168), dp(4)).apply {
+                topMargin = dp(5)
+            }
+            background = GradientDrawable().apply {
+                cornerRadius = dp(99).toFloat()
+                setColor(Color.parseColor("#24FFFFFF"))
+            }
+        }
+
+        val fill = View(context).apply {
+            layoutParams = FrameLayout.LayoutParams(dp(12), FrameLayout.LayoutParams.MATCH_PARENT)
+            background = GradientDrawable().apply {
+                cornerRadius = dp(99).toFloat()
+                setColor(accentColor)
+            }
+        }
+        track.addView(fill)
+
+        // Tap-to-Expand Controls Row (hidden by default so floating pill stays sleek)
+        val controlsRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = dp(7)
+            }
+        }
+
+        val pauseBtn = TextView(context).apply {
+            text = "Pause"
+            textSize = 10f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.parseColor("#041E16"))
+            gravity = Gravity.CENTER
+            setPadding(dp(10), dp(5), dp(10), dp(5))
+            background = GradientDrawable().apply {
+                cornerRadius = dp(10).toFloat()
+                setColor(accentColor)
+            }
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = dp(6)
+            }
+            setOnClickListener {
+                if (widgetStrictMode && widgetIsRunning) {
+                    openStudyWithBuddy()
+                } else {
+                    onOverlayCommand?.invoke("toggle_pause")
+                }
+            }
+        }
+
+        val openBtn = TextView(context).apply {
+            text = "Open App ↗"
+            textSize = 10f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.parseColor("#E2E8F0"))
+            gravity = Gravity.CENTER
+            setPadding(dp(10), dp(5), dp(10), dp(5))
+            background = GradientDrawable().apply {
+                cornerRadius = dp(10).toFloat()
+                setColor(Color.parseColor("#1E293B"))
+            }
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            setOnClickListener {
+                openStudyWithBuddy()
+            }
+        }
+
+        controlsRow.addView(pauseBtn)
+        controlsRow.addView(openBtn)
+
+        root.addView(headerRow)
+        root.addView(clockTv)
+        root.addView(subTv)
+        root.addView(track)
+        root.addView(controlsRow)
 
         val params = WindowManager.LayoutParams(
+            dp(196),
             WindowManager.LayoutParams.WRAP_CONTENT,
-            WindowManager.LayoutParams.WRAP_CONTENT,
-            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            overlayWindowType(),
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.START
-            x = dp(20)
+            x = dp(12)
             y = dp(140)
         }
 
@@ -162,6 +390,7 @@ class SwbOverlayManager(private val context: Context) {
         root.setOnTouchListener { _, event ->
             when (event.action) {
                 MotionEvent.ACTION_DOWN -> {
+                    snapAnimator?.cancel()
                     startX = params.x
                     startY = params.y
                     touchX = event.rawX
@@ -169,8 +398,10 @@ class SwbOverlayManager(private val context: Context) {
                     true
                 }
                 MotionEvent.ACTION_MOVE -> {
+                    val metrics = context.resources.displayMetrics
+                    val maxY = max(dp(80), metrics.heightPixels - dp(120))
                     params.x = startX + (event.rawX - touchX).toInt()
-                    params.y = startY + (event.rawY - touchY).toInt()
+                    params.y = (startY + (event.rawY - touchY).toInt()).coerceIn(dp(36), maxY)
                     try {
                         windowManager.updateViewLayout(root, params)
                     } catch (_: Exception) {
@@ -180,7 +411,9 @@ class SwbOverlayManager(private val context: Context) {
                 MotionEvent.ACTION_UP -> {
                     val moved = abs(event.rawX - touchX) + abs(event.rawY - touchY)
                     if (moved < dp(10)) {
-                        openStudyWithBuddy()
+                        toggleExpandedControls()
+                    } else {
+                        snapToNearestEdge(root, params)
                     }
                     true
                 }
@@ -193,14 +426,185 @@ class SwbOverlayManager(private val context: Context) {
             timerRootView = root
             timerParams = params
             timerTitleView = titleTv
+            timerBadgeView = badgeTv
             timerClockView = clockTv
+            timerSubView = subTv
             timerDotView = dot
+            progressTrackView = track
+            progressFillView = fill
+            controlsRowView = controlsRow
+            pauseBtnView = pauseBtn
+            controlsExpanded = false
         } catch (_: Exception) {
         }
     }
 
-    fun hideFloatingTimer() {
+    private fun toggleExpandedControls() {
+        controlsExpanded = !controlsExpanded
+        controlsRowView?.visibility = if (controlsExpanded) View.VISIBLE else View.GONE
+        timerRootView?.let { view ->
+            timerParams?.let { params ->
+                try {
+                    windowManager.updateViewLayout(view, params)
+                } catch (_: Exception) {
+                }
+            }
+        }
+    }
+
+    private fun snapToNearestEdge(view: View, params: WindowManager.LayoutParams) {
+        val metrics = context.resources.displayMetrics
+        val margin = dp(10)
+        val viewWidth = if (view.width > 0) view.width else dp(196)
+        val centerX = params.x + viewWidth / 2
+        val targetX = if (centerX < metrics.widthPixels / 2) {
+            margin
+        } else {
+            max(margin, metrics.widthPixels - viewWidth - margin)
+        }
+
+        snapAnimator?.cancel()
+        snapAnimator = ValueAnimator.ofInt(params.x, targetX).apply {
+            duration = 220L
+            interpolator = DecelerateInterpolator()
+            addUpdateListener { anim ->
+                params.x = anim.animatedValue as Int
+                try {
+                    if (timerRootView === view) {
+                        windowManager.updateViewLayout(view, params)
+                    }
+                } catch (_: Exception) {
+                }
+            }
+            start()
+        }
+    }
+
+    private fun renderCurrentWidgetState() {
+        val root = timerRootView ?: return
+        val accentColor = parseColorSafe(widgetAccentHex, Color.parseColor("#10B981"))
+
+        root.background = GradientDrawable().apply {
+            cornerRadius = dp(18).toFloat()
+            setColor(Color.parseColor("#EB06110E"))
+            setStroke(dp(2), accentColor)
+        }
+
+        timerDotView?.background = GradientDrawable().apply {
+            shape = GradientDrawable.OVAL
+            setColor(
+                when {
+                    widgetKind == "note" -> accentColor
+                    widgetIsRunning -> accentColor
+                    else -> Color.parseColor("#F59E0B")
+                }
+            )
+        }
+
+        timerTitleView?.text = widgetSubject.ifBlank { "Study With Buddy" }
+
+        val badgeLabel = when {
+            widgetKind == "note" -> "NOTE"
+            widgetKind == "streak" -> "STREAK"
+            widgetKind == "countdown" -> "EXAM"
+            widgetStrictMode && widgetMode == "focus" && widgetXpMultiplier >= 2 -> "2× XP"
+            widgetMode == "break" -> "BREAK"
+            widgetMode == "gym_rest" -> "REST"
+            widgetIsRunning -> "LIVE"
+            else -> "PAUSED"
+        }
+        timerBadgeView?.text = badgeLabel
+        timerBadgeView?.background = GradientDrawable().apply {
+            cornerRadius = dp(99).toFloat()
+            setColor(Color.argb(46, Color.red(accentColor), Color.green(accentColor), Color.blue(accentColor)))
+        }
+
+        val remSec = computeLiveRemainingSec()
+        val pct = if (widgetTotalSec > 0L) {
+            ((widgetTotalSec - remSec).toFloat() / widgetTotalSec.toFloat()).coerceIn(0f, 1f)
+        } else {
+            0f
+        }
+
+        when (widgetKind) {
+            "note" -> {
+                timerClockView?.textSize = 13f
+                timerClockView?.typeface = Typeface.DEFAULT_BOLD
+                timerClockView?.setTextColor(Color.parseColor("#F8FAFC"))
+                timerClockView?.text = widgetNoteText.ifBlank { "Stay focused!" }
+                timerSubView?.visibility = View.GONE
+                progressTrackView?.visibility = View.GONE
+                pauseBtnView?.visibility = View.GONE
+            }
+            "streak" -> {
+                timerClockView?.textSize = 18f
+                timerClockView?.typeface = Typeface.MONOSPACE
+                timerClockView?.setTypeface(timerClockView?.typeface, Typeface.BOLD)
+                timerClockView?.setTextColor(accentColor)
+                timerClockView?.text = "${widgetStreakDays}d Streak 🔥"
+                if (widgetSecondaryText.isNotBlank()) {
+                    timerSubView?.text = widgetSecondaryText
+                    timerSubView?.visibility = View.VISIBLE
+                } else {
+                    timerSubView?.visibility = View.GONE
+                }
+                progressTrackView?.visibility = View.VISIBLE
+                pauseBtnView?.visibility = View.GONE
+            }
+            "countdown" -> {
+                timerClockView?.textSize = 17f
+                timerClockView?.typeface = Typeface.MONOSPACE
+                timerClockView?.setTypeface(timerClockView?.typeface, Typeface.BOLD)
+                timerClockView?.setTextColor(accentColor)
+                timerClockView?.text = formatClock(remSec)
+                if (widgetSecondaryText.isNotBlank()) {
+                    timerSubView?.text = widgetSecondaryText
+                    timerSubView?.visibility = View.VISIBLE
+                } else {
+                    timerSubView?.visibility = View.GONE
+                }
+                progressTrackView?.visibility = View.VISIBLE
+                pauseBtnView?.visibility = View.GONE
+            }
+            else -> {
+                timerClockView?.textSize = 21f
+                timerClockView?.typeface = Typeface.MONOSPACE
+                timerClockView?.setTypeface(timerClockView?.typeface, Typeface.BOLD)
+                timerClockView?.setTextColor(Color.WHITE)
+                timerClockView?.text = staticTimeOverride ?: formatClock(remSec)
+                timerSubView?.visibility = View.GONE
+                progressTrackView?.visibility = View.VISIBLE
+                pauseBtnView?.visibility = View.VISIBLE
+                pauseBtnView?.text = when {
+                    widgetStrictMode && widgetIsRunning -> "Locked"
+                    widgetIsRunning -> "Pause"
+                    else -> "Resume"
+                }
+                pauseBtnView?.background = GradientDrawable().apply {
+                    cornerRadius = dp(10).toFloat()
+                    setColor(accentColor)
+                }
+            }
+        }
+
+        val trackW = dp(168)
+        val fillW = max(dp(8), (trackW * pct).toInt())
+        progressFillView?.layoutParams = FrameLayout.LayoutParams(
+            fillW,
+            FrameLayout.LayoutParams.MATCH_PARENT
+        )
+        progressFillView?.background = GradientDrawable().apply {
+            cornerRadius = dp(99).toFloat()
+            setColor(accentColor)
+        }
+    }
+
+    fun hideFloatingTimer(notifyClosed: Boolean = true) {
         mainHandler.post {
+            mainHandler.removeCallbacks(tickRunnable)
+            snapAnimator?.cancel()
+            snapAnimator = null
+            val wasVisible = timerRootView != null
             timerRootView?.let { view ->
                 try {
                     windowManager.removeView(view)
@@ -210,8 +614,18 @@ class SwbOverlayManager(private val context: Context) {
             timerRootView = null
             timerParams = null
             timerTitleView = null
+            timerBadgeView = null
             timerClockView = null
+            timerSubView = null
             timerDotView = null
+            progressTrackView = null
+            progressFillView = null
+            controlsRowView = null
+            pauseBtnView = null
+            controlsExpanded = false
+            if (notifyClosed && wasVisible) {
+                onOverlayClosed?.invoke()
+            }
         }
     }
 
@@ -299,7 +713,7 @@ class SwbOverlayManager(private val context: Context) {
             val params = WindowManager.LayoutParams(
                 WindowManager.LayoutParams.MATCH_PARENT,
                 WindowManager.LayoutParams.MATCH_PARENT,
-                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                overlayWindowType(),
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
                 PixelFormat.TRANSLUCENT
             )
@@ -339,7 +753,7 @@ class SwbOverlayManager(private val context: Context) {
     }
 
     fun cleanup() {
-        hideFloatingTimer()
+        hideFloatingTimer(notifyClosed = false)
         hideStrictRoastOverlay()
     }
 }
