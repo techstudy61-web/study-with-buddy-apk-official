@@ -90,7 +90,8 @@ class MainActivity : AppCompatActivity() {
         settings.allowContentAccess = true
         settings.javaScriptCanOpenWindowsAutomatically = true
         settings.cacheMode = WebSettings.LOAD_DEFAULT
-        settings.userAgentString = settings.userAgentString.replace("; wv", "") + " SWB_NATIVE_APK/1.0"
+        settings.userAgentString =
+            settings.userAgentString.replace("; wv", "") + " SWB_NATIVE_APK/1.1"
 
         CookieManager.getInstance().setAcceptCookie(true)
         CookieManager.getInstance().setAcceptThirdPartyCookies(webView, true)
@@ -214,6 +215,25 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         }
+
+        SwbNativeService.onOverlayClosed = {
+            val js = "window.dispatchEvent(new CustomEvent('swb-native-overlay-closed'));"
+            runOnUiThread {
+                if (::webView.isInitialized) {
+                    webView.evaluateJavascript(js, null)
+                }
+            }
+        }
+
+        SwbNativeService.onOverlayCommand = { cmd ->
+            val safeCmd = JSONObject.quote(cmd)
+            val js = "window.dispatchEvent(new CustomEvent('swb-live-timer-cmd', { detail: $safeCmd }));"
+            runOnUiThread {
+                if (::webView.isInitialized) {
+                    webView.evaluateJavascript(js, null)
+                }
+            }
+        }
     }
 
     private fun injectNativeBridgeJs() {
@@ -221,33 +241,43 @@ class MainActivity : AppCompatActivity() {
             (function() {
                 if (!window.__SWBAndroid) return;
                 const native = window.__SWBAndroid;
+                function pinPayload(payload) {
+                    try {
+                        return Boolean(native.pinFloatingWidget(JSON.stringify(payload || {})));
+                    } catch (e) {
+                        return false;
+                    }
+                }
                 window.SWBNativeBridge = {
                     isNativeApk: true,
+                    isNativeDesktop: false,
                     platform: 'android',
-                    version: '1.0.1',
+                    version: '1.1.0',
                     floatingOverlay: {
                         isSupported: true,
                         hasPermission: function() { return native.hasOverlayPermission(); },
                         requestPermission: function() { native.requestOverlayPermission(); },
+                        isPinned: function() { return native.isFloatingWidgetPinned(); },
+                        pin: function(payload) {
+                            return pinPayload(payload);
+                        },
+                        unpin: function() {
+                            native.hideFloatingTimer();
+                            return true;
+                        },
                         show: function(a, b, c, d) {
                             if (typeof a === 'object' && a !== null) {
-                                native.showFloatingTimer(
-                                    String(a.timeText || a.time || '25:00'),
-                                    String(a.label || a.subject || 'Focus'),
-                                    String(a.accent || a.color || '#22D3EE'),
-                                    a.isRunning !== false
-                                );
-                            } else {
-                                native.showFloatingTimer(
-                                    String(a || '25:00'),
-                                    String(b || 'Focus'),
-                                    String(c || '#22D3EE'),
-                                    d !== false
-                                );
+                                return pinPayload(a);
                             }
+                            return Boolean(native.showFloatingTimer(
+                                String(a || '25:00'),
+                                String(b || 'Focus'),
+                                String(c || '#10B981'),
+                                d !== false
+                            ));
                         },
                         update: function(a, b, c, d) {
-                            this.show(a, b, c, d);
+                            return this.show(a, b, c, d);
                         },
                         hide: function() { native.hideFloatingTimer(); }
                     },
@@ -287,7 +317,7 @@ class MainActivity : AppCompatActivity() {
                         requestRuntime: function() { native.requestRuntimePermissions(); }
                     }
                 };
-                window.dispatchEvent(new CustomEvent('swb-native-bridge-ready', { detail: { version: '1.0.1' } }));
+                window.dispatchEvent(new CustomEvent('swb-native-bridge-ready', { detail: { version: '1.1.0' } }));
             })();
         """.trimIndent()
 
@@ -341,8 +371,8 @@ class MainActivity : AppCompatActivity() {
 
         if (!Settings.canDrawOverlays(this)) {
             AlertDialog.Builder(this)
-                .setTitle("Enable Floating Timer & Strict Shield")
-                .setMessage("Study With Buddy ko Pin-Over-Apps timer aur YouTube Blocker ke liye 'Display over other apps' permission chahiye.")
+                .setTitle("Enable Floating Widgets & Strict Shield")
+                .setMessage("Study With Buddy ko Pin-Over-Apps widgets aur YouTube Blocker ke liye 'Display over other apps' permission chahiye.")
                 .setPositiveButton("Allow Now") { _, _ -> openOverlaySettings() }
                 .setNegativeButton("Later", null)
                 .show()
@@ -363,23 +393,40 @@ class MainActivity : AppCompatActivity() {
     private fun hasUsageStatsPermission(): Boolean {
         val appOps = getSystemService(Context.APP_OPS_SERVICE) as AppOpsManager
         val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            appOps.unsafeCheckOpNoThrow(AppOpsManager.OPSTR_GET_USAGE_STATS, Process.myUid(), packageName)
+            appOps.unsafeCheckOpNoThrow(
+                AppOpsManager.OPSTR_GET_USAGE_STATS,
+                Process.myUid(),
+                packageName
+            )
         } else {
             @Suppress("DEPRECATION")
-            appOps.checkOpNoThrow(AppOpsManager.OPSTR_GET_USAGE_STATS, Process.myUid(), packageName)
+            appOps.checkOpNoThrow(
+                AppOpsManager.OPSTR_GET_USAGE_STATS,
+                Process.myUid(),
+                packageName
+            )
         }
         return mode == AppOpsManager.MODE_ALLOWED
     }
 
     private fun openOverlaySettings() {
         try {
+            Toast.makeText(
+                this,
+                "Allow 'Display over other apps' for Study With Buddy to pin widgets over any app",
+                Toast.LENGTH_LONG
+            ).show()
             val intent = Intent(
                 Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
                 Uri.parse("package:$packageName")
             )
             startActivity(intent)
         } catch (_: Exception) {
-            Toast.makeText(this, "Settings > Special app access > Display over other apps", Toast.LENGTH_LONG).show()
+            Toast.makeText(
+                this,
+                "Settings > Special app access > Display over other apps",
+                Toast.LENGTH_LONG
+            ).show()
         }
     }
 
@@ -387,7 +434,11 @@ class MainActivity : AppCompatActivity() {
         try {
             startActivity(Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS))
         } catch (_: Exception) {
-            Toast.makeText(this, "Settings > Special app access > Usage access", Toast.LENGTH_LONG).show()
+            Toast.makeText(
+                this,
+                "Settings > Special app access > Usage access",
+                Toast.LENGTH_LONG
+            ).show()
         }
     }
 
@@ -401,10 +452,27 @@ class MainActivity : AppCompatActivity() {
     inner class SwbJsBridge {
 
         @JavascriptInterface
-        fun showFloatingTimer(timeText: String, label: String, accent: String, isRunning: Boolean) {
+        fun pinFloatingWidget(payloadJson: String): Boolean {
             if (!Settings.canDrawOverlays(this@MainActivity)) {
                 runOnUiThread { openOverlaySettings() }
-                return
+                return false
+            }
+            startNativeServiceSafe(SwbNativeService.ACTION_SHOW_TIMER) {
+                putExtra(SwbNativeService.EXTRA_WIDGET_PAYLOAD_JSON, payloadJson)
+            }
+            return true
+        }
+
+        @JavascriptInterface
+        fun showFloatingTimer(
+            timeText: String,
+            label: String,
+            accent: String,
+            isRunning: Boolean
+        ): Boolean {
+            if (!Settings.canDrawOverlays(this@MainActivity)) {
+                runOnUiThread { openOverlaySettings() }
+                return false
             }
             startNativeServiceSafe(SwbNativeService.ACTION_SHOW_TIMER) {
                 putExtra(SwbNativeService.EXTRA_TIME_TEXT, timeText)
@@ -412,12 +480,16 @@ class MainActivity : AppCompatActivity() {
                 putExtra(SwbNativeService.EXTRA_ACCENT, accent)
                 putExtra(SwbNativeService.EXTRA_RUNNING, isRunning)
             }
+            return true
         }
 
         @JavascriptInterface
         fun hideFloatingTimer() {
             startNativeServiceSafe(SwbNativeService.ACTION_HIDE_TIMER)
         }
+
+        @JavascriptInterface
+        fun isFloatingWidgetPinned(): Boolean = SwbNativeService.isFloatingOverlayActive
 
         @JavascriptInterface
         fun enableStrictBlocker(roastLevel: String, blockedPackagesJson: String) {
@@ -491,224 +563,8 @@ class MainActivity : AppCompatActivity() {
     override fun onDestroy() {
         SwbNativeService.onStepsUpdated = null
         SwbNativeService.onBlockedAppDetected = null
-        super.onDestroy()
-    }
-}
-: function() { native.disableStrictBlocker(); },
-                        testRoast: function(level) { native.testStrictRoast(String(level || 'strict')); },
-                        triggerTestPopup: function(level) { native.testStrictRoast(String(level || 'strict')); }
-                    },
-                    stepTracker: {
-                        isAvailable: true,
-                        getTodaySteps: function() { return native.getTodaySteps(); }
-                    },
-                    permissions: {
-                        status: function() {
-                            return {
-                                overlay: native.hasOverlayPermission(),
-                                usageStats: native.hasUsagePermission()
-                            };
-                        },
-                        requestOverlay: function() { native.requestOverlayPermission(); },
-                        requestUsageStats: function() { native.requestUsagePermission(); },
-                        requestRuntime: function() { native.requestRuntimePermissions(); }
-                    }
-                };
-                window.dispatchEvent(new CustomEvent('swb-native-bridge-ready', { detail: { version: '1.0.0' } }));
-            })();
-        """.trimIndent()
-
-        webView.evaluateJavascript(bridgeScript, null)
-    }
-
-    private fun startNativeServiceSafe(action: String = SwbNativeService.ACTION_START_SERVICE, extras: Intent.() -> Unit = {}) {
-        val intent = Intent(this, SwbNativeService::class.java).apply {
-            this.action = action
-            extras()
-        }
-        try {
-            ContextCompat.startForegroundService(this, intent)
-        } catch (_: Exception) {
-        }
-    }
-
-    private fun requestRuntimePermissionsIfNeeded() {
-        val needed = mutableListOf<String>()
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            if (!hasPerm(Manifest.permission.POST_NOTIFICATIONS)) {
-                needed.add(Manifest.permission.POST_NOTIFICATIONS)
-            }
-        }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            if (!hasPerm(Manifest.permission.ACTIVITY_RECOGNITION)) {
-                needed.add(Manifest.permission.ACTIVITY_RECOGNITION)
-            }
-        }
-        if (!hasPerm(Manifest.permission.ACCESS_FINE_LOCATION)) {
-            needed.add(Manifest.permission.ACCESS_FINE_LOCATION)
-        }
-        if (!hasPerm(Manifest.permission.RECORD_AUDIO)) {
-            needed.add(Manifest.permission.RECORD_AUDIO)
-        }
-
-        if (needed.isNotEmpty()) {
-            runtimePermLauncher.launch(needed.toTypedArray())
-        } else {
-            promptSpecialPermissionsOnce()
-        }
-    }
-
-    private fun promptSpecialPermissionsOnce() {
-        val prefs = getSharedPreferences(PREFS_ONBOARD, MODE_PRIVATE)
-        if (prefs.getBoolean("special_prompted", false)) return
-        prefs.edit().putBoolean("special_prompted", true).apply()
-
-        if (!Settings.canDrawOverlays(this)) {
-            AlertDialog.Builder(this)
-                .setTitle("Enable Floating Timer & Strict Shield")
-                .setMessage("Study With Buddy ko Pin-Over-Apps timer aur YouTube Blocker ke liye 'Display over other apps' permission chahiye.")
-                .setPositiveButton("Allow Now") { _, _ -> openOverlaySettings() }
-                .setNegativeButton("Later", null)
-                .show()
-        } else if (!hasUsageStatsPermission()) {
-            AlertDialog.Builder(this)
-                .setTitle("Enable Strict App Blocker")
-                .setMessage("Strict Focus Mode mein YouTube/Instagram detect karne ke liye 'Usage Access' allow karein.")
-                .setPositiveButton("Allow Now") { _, _ -> openUsageStatsSettings() }
-                .setNegativeButton("Later", null)
-                .show()
-        }
-    }
-
-    private fun hasPerm(permission: String): Boolean {
-        return ContextCompat.checkSelfPermission(this, permission) == PackageManager.PERMISSION_GRANTED
-    }
-
-    private fun hasUsageStatsPermission(): Boolean {
-        val appOps = getSystemService(Context.APP_OPS_SERVICE) as AppOpsManager
-        val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            appOps.unsafeCheckOpNoThrow(AppOpsManager.OPSTR_GET_USAGE_STATS, Process.myUid(), packageName)
-        } else {
-            @Suppress("DEPRECATION")
-            appOps.checkOpNoThrow(AppOpsManager.OPSTR_GET_USAGE_STATS, Process.myUid(), packageName)
-        }
-        return mode == AppOpsManager.MODE_ALLOWED
-    }
-
-    private fun openOverlaySettings() {
-        try {
-            val intent = Intent(
-                Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-                Uri.parse("package:$packageName")
-            )
-            startActivity(intent)
-        } catch (_: Exception) {
-            Toast.makeText(this, "Settings > Special app access > Display over other apps", Toast.LENGTH_LONG).show()
-        }
-    }
-
-    private fun openUsageStatsSettings() {
-        try {
-            startActivity(Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS))
-        } catch (_: Exception) {
-            Toast.makeText(this, "Settings > Special app access > Usage access", Toast.LENGTH_LONG).show()
-        }
-    }
-
-    private fun openExternalUri(uri: Uri) {
-        try {
-            startActivity(Intent(Intent.ACTION_VIEW, uri))
-        } catch (_: Exception) {
-        }
-    }
-
-    inner class SwbJsBridge {
-
-        @JavascriptInterface
-        fun showFloatingTimer(timeText: String, label: String, accent: String, isRunning: Boolean) {
-            if (!Settings.canDrawOverlays(this@MainActivity)) {
-                runOnUiThread { openOverlaySettings() }
-                return
-            }
-            startNativeServiceSafe(SwbNativeService.ACTION_SHOW_TIMER) {
-                putExtra(SwbNativeService.EXTRA_TIME_TEXT, timeText)
-                putExtra(SwbNativeService.EXTRA_LABEL, label)
-                putExtra(SwbNativeService.EXTRA_ACCENT, accent)
-                putExtra(SwbNativeService.EXTRA_RUNNING, isRunning)
-            }
-        }
-
-        @JavascriptInterface
-        fun hideFloatingTimer() {
-            startNativeServiceSafe(SwbNativeService.ACTION_HIDE_TIMER)
-        }
-
-        @JavascriptInterface
-        fun enableStrictBlocker(roastLevel: String, blockedPackagesJson: String) {
-            val pkgList = ArrayList<String>()
-            try {
-                val arr = JSONArray(blockedPackagesJson)
-                for (i in 0 until arr.length()) {
-                    val item = arr.optString(i)
-                    if (item.isNotBlank()) pkgList.add(item)
-                }
-            } catch (_: Exception) {
-            }
-            startNativeServiceSafe(SwbNativeService.ACTION_ENABLE_BLOCKER) {
-                putExtra(SwbNativeService.EXTRA_ROAST_LEVEL, roastLevel)
-                if (pkgList.isNotEmpty()) {
-                    putStringArrayListExtra(SwbNativeService.EXTRA_BLOCKED_PACKAGES, pkgList)
-                }
-            }
-        }
-
-        @JavascriptInterface
-        fun disableStrictBlocker() {
-            startNativeServiceSafe(SwbNativeService.ACTION_DISABLE_BLOCKER)
-        }
-
-        @JavascriptInterface
-        fun testStrictRoast(roastLevel: String) {
-            if (!Settings.canDrawOverlays(this@MainActivity)) {
-                runOnUiThread { openOverlaySettings() }
-                return
-            }
-            startNativeServiceSafe(SwbNativeService.ACTION_TEST_ROAST) {
-                putExtra(SwbNativeService.EXTRA_ROAST_LEVEL, roastLevel)
-            }
-        }
-
-        @JavascriptInterface
-        fun getTodaySteps(): Int = SwbNativeService.currentTodaySteps
-
-        @JavascriptInterface
-        fun isBlockerActive(): Boolean = SwbNativeService.isBlockerRunning
-
-        @JavascriptInterface
-        fun hasOverlayPermission(): Boolean = Settings.canDrawOverlays(this@MainActivity)
-
-        @JavascriptInterface
-        fun hasUsagePermission(): Boolean = hasUsageStatsPermission()
-
-        @JavascriptInterface
-        fun requestOverlayPermission() {
-            runOnUiThread { openOverlaySettings() }
-        }
-
-        @JavascriptInterface
-        fun requestUsagePermission() {
-            runOnUiThread { openUsageStatsSettings() }
-        }
-
-        @JavascriptInterface
-        fun requestRuntimePermissions() {
-            runOnUiThread { requestRuntimePermissionsIfNeeded() }
-        }
-    }
-
-    override fun onDestroy() {
-        SwbNativeService.onStepsUpdated = null
-        SwbNativeService.onBlockedAppDetected = null
+        SwbNativeService.onOverlayClosed = null
+        SwbNativeService.onOverlayCommand = null
         super.onDestroy()
     }
 }
