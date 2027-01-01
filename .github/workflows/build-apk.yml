@@ -1,0 +1,46 @@
+name: Build Study With Buddy APK
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Set up Gradle 8.7
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+
+      - name: Build Debug APK
+        run: gradle assembleDebug --no-daemon
+
+      - name: Rename APK cleanly
+        run: cp app/build/outputs/apk/debug/app-debug.apk StudyWithBuddy-v1.apk
+
+      - name: Upload APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: StudyWithBuddy-APK
+          path: StudyWithBuddy-v1.apk
+
+      - name: Publish to GitHub Releases
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.0-latest
+          name: Study With Buddy Native APK
+          body: "Official Study With Buddy Android APK (SWBNativeBridge: YouTube Blocker, Floating Timer Overlay & Hardware Step Counter) — ASM Dynamic Studio."
+          files: StudyWithBuddy-v1.apk
