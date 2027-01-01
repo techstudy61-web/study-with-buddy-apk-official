@@ -1,0 +1,39 @@
+{
+  "name": "study-with-buddy-desktop",
+  "productName": "Study With Buddy",
+  "version": "1.0.0",
+  "description": "Study With Buddy Desktop App by ASM Dynamic Studio",
+  "author": "ASM Dynamic Studio",
+  "main": "main.js",
+  "scripts": {
+    "start": "electron .",
+    "dist": "electron-builder --win --publish never"
+  },
+  "devDependencies": {
+    "electron": "^31.0.0",
+    "electron-builder": "^24.13.3"
+  },
+  "build": {
+    "appId": "com.asmdynamic.studywithbuddy.desktop",
+    "productName": "Study With Buddy",
+    "directories": {
+      "output": "dist"
+    },
+    "files": [
+      "main.js",
+      "preload.js",
+      "package.json"
+    ],
+    "win": {
+      "target": [
+        "nsis",
+        "portable"
+      ],
+      "signAndEditExecutable": false
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true
+    }
+  }
+}
