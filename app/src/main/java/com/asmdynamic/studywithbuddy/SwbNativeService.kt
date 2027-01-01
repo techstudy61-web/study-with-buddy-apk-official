@@ -39,6 +39,7 @@ class SwbNativeService : Service(), SensorEventListener {
         const val ACTION_DISABLE_BLOCKER = "SWB_DISABLE_BLOCKER"
         const val ACTION_TEST_ROAST = "SWB_TEST_ROAST"
 
+        const val EXTRA_WIDGET_PAYLOAD_JSON = "widget_payload_json"
         const val EXTRA_TIME_TEXT = "time_text"
         const val EXTRA_LABEL = "label"
         const val EXTRA_ACCENT = "accent"
@@ -56,8 +57,13 @@ class SwbNativeService : Service(), SensorEventListener {
         @Volatile
         var isBlockerRunning: Boolean = false
 
+        @Volatile
+        var isFloatingOverlayActive: Boolean = false
+
         var onStepsUpdated: ((Int) -> Unit)? = null
         var onBlockedAppDetected: ((String, String) -> Unit)? = null
+        var onOverlayClosed: (() -> Unit)? = null
+        var onOverlayCommand: ((String) -> Unit)? = null
 
         val DEFAULT_BLOCKED_APPS = mapOf(
             "com.google.android.youtube" to "YouTube",
@@ -94,7 +100,15 @@ class SwbNativeService : Service(), SensorEventListener {
 
     override fun onCreate() {
         super.onCreate()
-        overlayManager = SwbOverlayManager(this)
+        overlayManager = SwbOverlayManager(this).apply {
+            onOverlayClosed = {
+                isFloatingOverlayActive = false
+                SwbNativeService.onOverlayClosed?.invoke()
+            }
+            onOverlayCommand = { cmd ->
+                SwbNativeService.onOverlayCommand?.invoke(cmd)
+            }
+        }
         sensorManager = getSystemService(Context.SENSOR_SERVICE) as SensorManager
 
         loadStoredSteps()
@@ -104,7 +118,6 @@ class SwbNativeService : Service(), SensorEventListener {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        // Always ensure step sensor is registered once permission is granted
         registerStepCounter()
 
         when (intent?.action) {
@@ -112,14 +125,22 @@ class SwbNativeService : Service(), SensorEventListener {
                 onStepsUpdated?.invoke(currentTodaySteps)
             }
             ACTION_SHOW_TIMER -> {
-                val time = intent.getStringExtra(EXTRA_TIME_TEXT) ?: "25:00"
-                val label = intent.getStringExtra(EXTRA_LABEL) ?: "Focus"
-                val accent = intent.getStringExtra(EXTRA_ACCENT) ?: "#22D3EE"
-                val running = intent.getBooleanExtra(EXTRA_RUNNING, true)
-                overlayManager.showOrUpdateFloatingTimer(time, label, accent, running)
+                val payloadJson = intent.getStringExtra(EXTRA_WIDGET_PAYLOAD_JSON)
+                if (!payloadJson.isNullOrBlank()) {
+                    isFloatingOverlayActive = true
+                    overlayManager.showOrUpdateCustomWidget(payloadJson)
+                } else {
+                    val time = intent.getStringExtra(EXTRA_TIME_TEXT) ?: "25:00"
+                    val label = intent.getStringExtra(EXTRA_LABEL) ?: "Focus"
+                    val accent = intent.getStringExtra(EXTRA_ACCENT) ?: "#10B981"
+                    val running = intent.getBooleanExtra(EXTRA_RUNNING, true)
+                    isFloatingOverlayActive = true
+                    overlayManager.showOrUpdateFloatingTimer(time, label, accent, running)
+                }
             }
             ACTION_HIDE_TIMER -> {
-                overlayManager.hideFloatingTimer()
+                isFloatingOverlayActive = false
+                overlayManager.hideFloatingTimer(notifyClosed = false)
             }
             ACTION_ENABLE_BLOCKER -> {
                 roastLevel = intent.getStringExtra(EXTRA_ROAST_LEVEL) ?: "strict"
@@ -253,7 +274,6 @@ class SwbNativeService : Service(), SensorEventListener {
             return
         }
 
-        // Fallback for phones without hardware step chip: real-time accelerometer step detector
         val accel = sensorManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
         if (accel != null) {
             try {
@@ -347,7 +367,6 @@ class SwbNativeService : Service(), SensorEventListener {
                         .putInt("today_steps", 0)
                         .apply()
                 } else if (baseline < 0f || totalSinceBoot < baseline) {
-                    // Keep today's existing steps safe even if phone reboots mid-day
                     offset = currentTodaySteps
                     baseline = totalSinceBoot
                     prefs.edit()
@@ -377,7 +396,7 @@ class SwbNativeService : Service(), SensorEventListener {
                 "Study With Buddy Native Engine",
                 NotificationManager.IMPORTANCE_LOW
             ).apply {
-                description = "Keeps Floating Timer, Strict Blocker & Step Counter running smoothly"
+                description = "Keeps Floating Widgets, Strict Blocker & Step Counter running smoothly"
             }
             val nm = getSystemService(NotificationManager::class.java)
             nm.createNotificationChannel(channel)
@@ -417,65 +436,8 @@ class SwbNativeService : Service(), SensorEventListener {
 
     override fun onDestroy() {
         isBlockerRunning = false
+        isFloatingOverlayActive = false
         isStepRegistered = false
-        handler.removeCallbacks(monitorRunnable)
-        sensorManager.unregisterListener(this)
-        overlayManager.cleanup()
-        super.onDestroy()
-    }
-
-    override fun onBind(intent: Intent?): IBinder? = null
-}
-/ No-op
-    }
-
-    private fun createNotificationChannel() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val channel = NotificationChannel(
-                CHANNEL_ID,
-                "Study With Buddy Native Engine",
-                NotificationManager.IMPORTANCE_LOW
-            ).apply {
-                description = "Keeps Floating Timer, Strict Blocker & Step Counter running smoothly"
-            }
-            val nm = getSystemService(NotificationManager::class.java)
-            nm.createNotificationChannel(channel)
-        }
-    }
-
-    private fun buildNotification(text: String): Notification {
-        val openIntent = Intent(this, MainActivity::class.java)
-        val pendingIntent = PendingIntent.getActivity(
-            this,
-            0,
-            openIntent,
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
-        )
-        return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(R.drawable.ic_launcher_swb)
-            .setContentTitle("Study With Buddy")
-            .setContentText(text)
-            .setOngoing(true)
-            .setContentIntent(pendingIntent)
-            .build()
-    }
-
-    private fun startForegroundSafe(text: String) {
-        val notification = buildNotification(text)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            startForeground(NOTIF_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
-        } else {
-            startForeground(NOTIF_ID, notification)
-        }
-    }
-
-    private fun updateNotification(text: String) {
-        val nm = getSystemService(NotificationManager::class.java)
-        nm.notify(NOTIF_ID, buildNotification(text))
-    }
-
-    override fun onDestroy() {
-        isBlockerRunning = false
         handler.removeCallbacks(monitorRunnable)
         sensorManager.unregisterListener(this)
         overlayManager.cleanup()
