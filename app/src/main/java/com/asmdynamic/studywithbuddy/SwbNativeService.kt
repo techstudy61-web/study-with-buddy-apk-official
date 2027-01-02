@@ -22,6 +22,7 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
+import android.provider.Settings
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import java.text.SimpleDateFormat
@@ -88,12 +89,13 @@ class SwbNativeService : Service(), SensorEventListener {
     private var blockedPackages = DEFAULT_BLOCKED_APPS.keys.toMutableSet()
     private var roastLevel = "strict"
     private var lastTriggerMs = 0L
+    private var lastKnownForegroundPkg: String? = null
 
     private val monitorRunnable = object : Runnable {
         override fun run() {
             if (isBlockerRunning) {
                 checkForegroundDistraction()
-                handler.postDelayed(this, 1400L)
+                handler.postDelayed(this, 1300L)
             }
         }
     }
@@ -103,6 +105,7 @@ class SwbNativeService : Service(), SensorEventListener {
         overlayManager = SwbOverlayManager(this).apply {
             onOverlayClosed = {
                 isFloatingOverlayActive = false
+                updateStatusNotification()
                 SwbNativeService.onOverlayClosed?.invoke()
             }
             onOverlayCommand = { cmd ->
@@ -124,7 +127,13 @@ class SwbNativeService : Service(), SensorEventListener {
             ACTION_START_SERVICE -> {
                 onStepsUpdated?.invoke(currentTodaySteps)
             }
+
             ACTION_SHOW_TIMER -> {
+                if (!Settings.canDrawOverlays(this)) {
+                    isFloatingOverlayActive = false
+                    SwbNativeService.onOverlayClosed?.invoke()
+                    return START_STICKY
+                }
                 val payloadJson = intent.getStringExtra(EXTRA_WIDGET_PAYLOAD_JSON)
                 if (!payloadJson.isNullOrBlank()) {
                     isFloatingOverlayActive = true
@@ -137,11 +146,15 @@ class SwbNativeService : Service(), SensorEventListener {
                     isFloatingOverlayActive = true
                     overlayManager.showOrUpdateFloatingTimer(time, label, accent, running)
                 }
+                updateStatusNotification()
             }
+
             ACTION_HIDE_TIMER -> {
                 isFloatingOverlayActive = false
                 overlayManager.hideFloatingTimer(notifyClosed = false)
+                updateStatusNotification()
             }
+
             ACTION_ENABLE_BLOCKER -> {
                 roastLevel = intent.getStringExtra(EXTRA_ROAST_LEVEL) ?: "strict"
                 val customList = intent.getStringArrayListExtra(EXTRA_BLOCKED_PACKAGES)
@@ -150,21 +163,27 @@ class SwbNativeService : Service(), SensorEventListener {
                 } else {
                     DEFAULT_BLOCKED_APPS.keys.toMutableSet()
                 }
+                lastKnownForegroundPkg = null
                 isBlockerRunning = true
                 handler.removeCallbacks(monitorRunnable)
                 handler.post(monitorRunnable)
-                updateNotification("Strict Focus Shield ON · 2x XP Protected")
+                updateStatusNotification()
             }
+
             ACTION_DISABLE_BLOCKER -> {
                 isBlockerRunning = false
+                lastKnownForegroundPkg = null
                 handler.removeCallbacks(monitorRunnable)
                 overlayManager.hideStrictRoastOverlay()
-                updateNotification("Study With Buddy Active · Step Tracker ON")
+                updateStatusNotification()
             }
+
             ACTION_TEST_ROAST -> {
-                val lvl = intent.getStringExtra(EXTRA_ROAST_LEVEL) ?: roastLevel
-                overlayManager.showStrictRoastOverlay("YouTube", lvl)
-                onBlockedAppDetected?.invoke("com.google.android.youtube", "YouTube")
+                if (Settings.canDrawOverlays(this)) {
+                    val lvl = intent.getStringExtra(EXTRA_ROAST_LEVEL) ?: roastLevel
+                    overlayManager.showStrictRoastOverlay("YouTube", lvl)
+                    onBlockedAppDetected?.invoke("com.google.android.youtube", "YouTube")
+                }
             }
         }
         return START_STICKY
@@ -182,6 +201,7 @@ class SwbNativeService : Service(), SensorEventListener {
         if (isHomeLauncher(foregroundPkg)) return
 
         if (blockedPackages.contains(foregroundPkg)) {
+            if (!Settings.canDrawOverlays(this)) return
             val now = System.currentTimeMillis()
             if (now - lastTriggerMs < 4000L) return
             lastTriggerMs = now
@@ -192,15 +212,22 @@ class SwbNativeService : Service(), SensorEventListener {
         }
     }
 
+    /**
+     * Tracks foreground app across polls so staying inside YouTube/Instagram > 15s
+     * never causes a UsageEvents blindspot.
+     */
     private fun detectForegroundPackage(): String? {
         val usm = getSystemService(Context.USAGE_STATS_SERVICE) as? UsageStatsManager ?: return null
         val end = System.currentTimeMillis()
-        val start = end - 15_000L
+        val lookbackMs = if (lastKnownForegroundPkg == null) 60_000L else 15_000L
+        val start = end - lookbackMs
 
         return try {
             val events = usm.queryEvents(start, end)
             val event = UsageEvents.Event()
-            var latestPkg: String? = null
+            var latestResumedPkg: String? = null
+            var lastEventWasPauseForKnown = false
+
             val resumedType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 UsageEvents.Event.ACTIVITY_RESUMED
             } else {
@@ -208,15 +235,39 @@ class SwbNativeService : Service(), SensorEventListener {
                 UsageEvents.Event.MOVE_TO_FOREGROUND
             }
 
+            val pausedType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                UsageEvents.Event.ACTIVITY_PAUSED
+            } else {
+                @Suppress("DEPRECATION")
+                UsageEvents.Event.MOVE_TO_BACKGROUND
+            }
+
             while (events.hasNextEvent()) {
                 events.getNextEvent(event)
-                if (event.eventType == resumedType && !event.packageName.isNullOrBlank()) {
-                    latestPkg = event.packageName
+                val pkg = event.packageName
+                if (pkg.isNullOrBlank()) continue
+                when (event.eventType) {
+                    resumedType -> {
+                        latestResumedPkg = pkg
+                        lastEventWasPauseForKnown = false
+                    }
+                    pausedType -> {
+                        if (pkg == latestResumedPkg || (latestResumedPkg == null && pkg == lastKnownForegroundPkg)) {
+                            lastEventWasPauseForKnown = true
+                        }
+                    }
                 }
             }
-            latestPkg
+
+            if (latestResumedPkg != null) {
+                lastKnownForegroundPkg = latestResumedPkg
+            } else if (lastEventWasPauseForKnown) {
+                lastKnownForegroundPkg = null
+            }
+
+            lastKnownForegroundPkg
         } catch (_: Exception) {
-            null
+            lastKnownForegroundPkg
         }
     }
 
@@ -397,6 +448,7 @@ class SwbNativeService : Service(), SensorEventListener {
                 NotificationManager.IMPORTANCE_LOW
             ).apply {
                 description = "Keeps Floating Widgets, Strict Blocker & Step Counter running smoothly"
+                setShowBadge(false)
             }
             val nm = getSystemService(NotificationManager::class.java)
             nm.createNotificationChannel(channel)
@@ -404,7 +456,9 @@ class SwbNativeService : Service(), SensorEventListener {
     }
 
     private fun buildNotification(text: String): Notification {
-        val openIntent = Intent(this, MainActivity::class.java)
+        val openIntent = Intent(this, MainActivity::class.java).apply {
+            addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)
+        }
         val pendingIntent = PendingIntent.getActivity(
             this,
             0,
@@ -416,28 +470,47 @@ class SwbNativeService : Service(), SensorEventListener {
             .setContentTitle("Study With Buddy")
             .setContentText(text)
             .setOngoing(true)
+            .setSilent(true)
             .setContentIntent(pendingIntent)
             .build()
     }
 
+    private fun updateStatusNotification() {
+        val text = when {
+            isBlockerRunning && isFloatingOverlayActive -> "Strict Shield ON · Floating Widget Pinned"
+            isBlockerRunning -> "Strict Focus Shield ON · 2x XP Protected"
+            isFloatingOverlayActive -> "Floating Study Widget Pinned · Step Tracker ON"
+            else -> "Study With Buddy Active · Native Engine Ready"
+        }
+        updateNotification(text)
+    }
+
     private fun startForegroundSafe(text: String) {
-        val notification = buildNotification(text)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            startForeground(NOTIF_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
-        } else {
-            startForeground(NOTIF_ID, notification)
+        try {
+            val notification = buildNotification(text)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                startForeground(NOTIF_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+            } else {
+                startForeground(NOTIF_ID, notification)
+            }
+        } catch (_: Exception) {
+            // Avoid crash if system restricts background FGS start on OEM devices
         }
     }
 
     private fun updateNotification(text: String) {
-        val nm = getSystemService(NotificationManager::class.java)
-        nm.notify(NOTIF_ID, buildNotification(text))
+        try {
+            val nm = getSystemService(NotificationManager::class.java)
+            nm.notify(NOTIF_ID, buildNotification(text))
+        } catch (_: Exception) {
+        }
     }
 
     override fun onDestroy() {
         isBlockerRunning = false
         isFloatingOverlayActive = false
         isStepRegistered = false
+        lastKnownForegroundPkg = null
         handler.removeCallbacks(monitorRunnable)
         sensorManager.unregisterListener(this)
         overlayManager.cleanup()
