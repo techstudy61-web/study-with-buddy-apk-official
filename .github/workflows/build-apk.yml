@@ -25,22 +25,42 @@ jobs:
         with:
           gradle-version: '8.7'
 
-      - name: Build Debug APK
-        run: gradle assembleDebug --no-daemon
+      - name: Decode Release Keystore (if configured in GitHub Secrets)
+        shell: bash
+        env:
+          SWB_KEYSTORE_BASE64: ${{ secrets.SWB_KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "$SWB_KEYSTORE_BASE64" ]; then
+            echo "$SWB_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/swb-release.jks"
+            echo "SWB_KEYSTORE_PATH=$RUNNER_TEMP/swb-release.jks" >> "$GITHUB_ENV"
+            echo "Release keystore decoded cleanly."
+          else
+            echo "No SWB_KEYSTORE_BASE64 secret found — using fallback signing so release APK builds cleanly."
+          fi
 
-      - name: Rename APK cleanly
-        run: cp app/build/outputs/apk/debug/app-debug.apk StudyWithBuddy-v1.apk
+      - name: Build Signed Release APK
+        env:
+          SWB_KEYSTORE_PASSWORD: ${{ secrets.SWB_KEYSTORE_PASSWORD }}
+          SWB_KEY_ALIAS: ${{ secrets.SWB_KEY_ALIAS }}
+          SWB_KEY_PASSWORD: ${{ secrets.SWB_KEY_PASSWORD }}
+        run: gradle assembleRelease --no-daemon
 
-      - name: Upload APK Artifact
+      - name: Rename Release APK cleanly
+        run: cp app/build/outputs/apk/release/app-release.apk Study-With-Buddy-v2.0.0.apk
+
+      - name: Upload APK Artifact (Backup)
         uses: actions/upload-artifact@v4
         with:
-          name: StudyWithBuddy-APK
-          path: StudyWithBuddy-v1.apk
+          name: Study-With-Buddy-Android-APK
+          path: Study-With-Buddy-v2.0.0.apk
+          if-no-files-found: error
 
-      - name: Publish to GitHub Releases
+      - name: Publish APK to GitHub Releases
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.0-latest
-          name: Study With Buddy Native APK
-          body: "Official Study With Buddy Android APK (SWBNativeBridge: YouTube Blocker, Floating Timer Overlay & Hardware Step Counter) — ASM Dynamic Studio."
-          files: StudyWithBuddy-v1.apk
+          tag_name: v2.0.0-android
+          name: Study With Buddy v2.0.0 — Android Native APK
+          make_latest: true
+          fail_on_unmatched_files: true
+          body: "Official Study With Buddy v2.0.0 Android Native APK by ASM Dynamic Studio. Includes SWBNativeBridge v2.0 (Pin-Over-Apps Floating Widgets, Strict Mode YouTube/Instagram Blocker, Hardware Step Counter & 3D WebGL Ready WebView)."
+          files: Study-With-Buddy-v2.0.0.apk
