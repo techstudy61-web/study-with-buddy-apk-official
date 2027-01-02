@@ -1,12 +1,31 @@
 const { app, BrowserWindow, ipcMain, screen, shell } = require('electron');
 const path = require('path');
 
+const APP_ID = 'com.asmdynamic.studywithbuddy.desktop';
 const APP_URL = 'https://study-with-buddy-6cj.pages.dev/';
-const UA_TAG = 'SWB_NATIVE_EXE/1.1';
+const UA_TAG = 'SWB_NATIVE_EXE/2.0';
+
+// Ensure Three.js / WebGL 3D scenes stay hardware-accelerated on student laptops
+app.commandLine.appendSwitch('ignore-gpu-blocklist');
+app.commandLine.appendSwitch('enable-webgl');
+
+if (process.platform === 'win32') {
+  app.setAppUserModelId(APP_ID);
+}
 
 let mainWin = null;
 let overlayWin = null;
 let pendingOverlayPayload = null;
+
+// Prevent duplicate desktop windows when clicking shortcut twice
+const gotSingleInstanceLock = app.requestSingleInstanceLock();
+if (!gotSingleInstanceLock) {
+  app.quit();
+} else {
+  app.on('second-instance', () => {
+    bringMainWindowToFront();
+  });
+}
 
 function notifyMainOverlayState(isPinned, emitClosedEvent) {
   if (!mainWin || mainWin.isDestroyed()) return;
@@ -37,6 +56,75 @@ function bringMainWindowToFront() {
   mainWin.focus();
 }
 
+function buildOfflineFallbackHtml() {
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>Study With Buddy — Offline</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    min-height: 100vh;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: radial-gradient(circle at top, #08202c 0%, #030712 72%);
+    color: #f8fafc;
+    font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
+    padding: 24px;
+  }
+  .box {
+    max-width: 440px;
+    width: 100%;
+    text-align: center;
+    padding: 32px 26px;
+    border-radius: 22px;
+    background: rgba(8, 19, 30, 0.9);
+    border: 1px solid rgba(52, 211, 153, 0.35);
+    box-shadow: 0 24px 60px rgba(0, 0, 0, 0.6);
+  }
+  .badge {
+    display: inline-block;
+    font-size: 11px;
+    font-weight: 800;
+    letter-spacing: 0.16em;
+    text-transform: uppercase;
+    color: #6ee7b7;
+    background: rgba(16, 185, 129, 0.14);
+    border: 1px solid rgba(52, 211, 153, 0.35);
+    border-radius: 999px;
+    padding: 4px 12px;
+    margin-bottom: 16px;
+  }
+  h1 { font-size: 22px; font-weight: 800; margin-bottom: 8px; }
+  p { font-size: 13px; color: #94a3b8; line-height: 1.55; margin-bottom: 22px; }
+  button {
+    cursor: pointer;
+    border: none;
+    border-radius: 12px;
+    padding: 12px 22px;
+    font-size: 13px;
+    font-weight: 800;
+    color: #041812;
+    background: linear-gradient(90deg, #d4af37, #34d399);
+    transition: transform 140ms ease, filter 140ms ease;
+  }
+  button:hover { filter: brightness(1.08); }
+  button:active { transform: scale(0.97); }
+</style>
+</head>
+<body>
+  <div class="box">
+    <div class="badge">ASM Dynamic Studio</div>
+    <h1>No Internet Connection</h1>
+    <p>Study With Buddy could not reach the cloud sanctuary right now. Check your Wi-Fi or hotspot and click retry.</p>
+    <button onclick="window.location.href='${APP_URL}'">Retry Connection</button>
+  </div>
+</body>
+</html>`;
+}
+
 function createMainWindow() {
   mainWin = new BrowserWindow({
     width: 1280,
@@ -46,6 +134,7 @@ function createMainWindow() {
     title: 'Study With Buddy',
     backgroundColor: '#020617',
     autoHideMenuBar: true,
+    show: false,
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,
@@ -56,6 +145,20 @@ function createMainWindow() {
 
   const currentUa = mainWin.webContents.getUserAgent();
   mainWin.webContents.setUserAgent(`${currentUa} ${UA_TAG}`);
+
+  mainWin.once('ready-to-show', () => {
+    if (mainWin && !mainWin.isDestroyed()) {
+      mainWin.show();
+    }
+  });
+
+  mainWin.webContents.on('did-fail-load', (_event, errorCode, _errorDesc, _validatedURL, isMainFrame) => {
+    // Ignore aborted navigations (-3) and subframe loads
+    if (!isMainFrame || errorCode === -3) return;
+    if (!mainWin || mainWin.isDestroyed()) return;
+    mainWin.loadURL('data:text/html;charset=utf-8,' + encodeURIComponent(buildOfflineFallbackHtml()));
+    mainWin.show();
+  });
 
   mainWin.webContents.setWindowOpenHandler(({ url }) => {
     try {
@@ -480,6 +583,7 @@ ipcMain.on('swb-overlay-hide', () => {
 });
 
 app.whenReady().then(() => {
+  if (!gotSingleInstanceLock) return;
   createMainWindow();
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createMainWindow();
