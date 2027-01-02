@@ -25,10 +25,19 @@ jobs:
       - name: Build Windows Setup Installer (.exe)
         run: npx electron-builder --win --publish never
 
+      - name: Upload Installer Artifact (Backup)
+        uses: actions/upload-artifact@v4
+        with:
+          name: Study-With-Buddy-Windows-Installer
+          path: dist/Study-With-Buddy-v*-Installer.exe
+          if-no-files-found: error
+
       - name: Publish Setup Installer to GitHub Releases
         uses: softprops/action-gh-release@v2
         with:
           tag_name: v2.0.0-win
           name: Study With Buddy v2.0.0 — Windows Setup Installer
+          make_latest: true
+          fail_on_unmatched_files: true
           body: "Official Study With Buddy v2.0.0 Windows Setup Installer (.exe) by ASM Dynamic Studio. Permanent installation with Desktop & Start Menu shortcuts. Note: If Windows SmartScreen appears, click 'More info' -> 'Run anyway' (no need to turn off security)."
           files: dist/Study-With-Buddy-v*-Installer.exe
