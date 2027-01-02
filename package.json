@@ -1,7 +1,7 @@
 {
   "name": "study-with-buddy-desktop",
   "productName": "Study With Buddy",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "description": "Study With Buddy Desktop App by ASM Dynamic Studio",
   "author": "ASM Dynamic Studio",
   "main": "main.js",
@@ -44,7 +44,7 @@
       "shortcutName": "Study With Buddy",
       "runAfterFinish": true,
       "deleteAppDataOnUninstall": false,
-      "artifactName": "Study-With-Buddy-Setup-${version}.exe"
+      "artifactName": "Study-With-Buddy-v${version}-Installer.exe"
     }
   }
 }
