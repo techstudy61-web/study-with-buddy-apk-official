@@ -28,7 +28,7 @@ jobs:
       - name: Publish Setup Installer to GitHub Releases
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.0-win-latest
-          name: Study With Buddy Windows Setup Installer
-          body: "Official Study With Buddy Windows Desktop Setup Installer (.exe) by ASM Dynamic Studio. Permanent installation with Desktop and Start Menu shortcuts. (BuddyGym / Iron Arena is Mobile APK exclusive)."
-          files: dist/Study-With-Buddy-Setup-*.exe
+          tag_name: v2.0.0-win
+          name: Study With Buddy v2.0.0 — Windows Setup Installer
+          body: "Official Study With Buddy v2.0.0 Windows Setup Installer (.exe) by ASM Dynamic Studio. Permanent installation with Desktop & Start Menu shortcuts. Note: If Windows SmartScreen appears, click 'More info' -> 'Run anyway' (no need to turn off security)."
+          files: dist/Study-With-Buddy-v*-Installer.exe
