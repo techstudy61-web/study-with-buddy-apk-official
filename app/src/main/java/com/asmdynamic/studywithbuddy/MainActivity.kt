@@ -7,17 +7,20 @@ import android.app.AppOpsManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Color
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Process
 import android.provider.Settings
+import android.view.View
 import android.webkit.CookieManager
 import android.webkit.GeolocationPermissions
 import android.webkit.JavascriptInterface
 import android.webkit.PermissionRequest
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
+import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
 import android.webkit.WebView
@@ -39,6 +42,7 @@ class MainActivity : AppCompatActivity() {
 
     private lateinit var webView: WebView
     private var fileChooserCallback: ValueCallback<Array<Uri>>? = null
+    private var isShowingOfflineFallback: Boolean = false
 
     private val filePickerLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -52,6 +56,7 @@ class MainActivity : AppCompatActivity() {
         ActivityResultContracts.RequestMultiplePermissions()
     ) {
         startNativeServiceSafe(SwbNativeService.ACTION_START_SERVICE)
+        pushPermissionStatusToWeb()
         promptSpecialPermissionsOnce()
     }
 
@@ -59,7 +64,13 @@ class MainActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        webView = WebView(this)
+        window.decorView.setBackgroundColor(Color.parseColor("#05080E"))
+
+        webView = WebView(this).apply {
+            setBackgroundColor(Color.parseColor("#05080E"))
+            setLayerType(View.LAYER_TYPE_HARDWARE, null)
+            overScrollMode = View.OVER_SCROLL_NEVER
+        }
         setContentView(webView)
 
         setupWebView()
@@ -74,8 +85,91 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        if (::webView.isInitialized) {
+            webView.onResume()
+        }
         startNativeServiceSafe(SwbNativeService.ACTION_START_SERVICE)
         pushStepsToWeb(SwbNativeService.currentTodaySteps)
+        pushPermissionStatusToWeb()
+    }
+
+    override fun onPause() {
+        if (::webView.isInitialized) {
+            // Pauses WebGL painting in background without killing JS timer/bridge callbacks
+            webView.onPause()
+        }
+        super.onPause()
+    }
+
+    private fun buildOfflineFallbackHtml(): String {
+        return """
+            <!DOCTYPE html>
+            <html lang="en">
+            <head>
+            <meta charset="utf-8" />
+            <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+            <title>Study With Buddy — Offline</title>
+            <style>
+              * { box-sizing: border-box; margin: 0; padding: 0; }
+              body {
+                min-height: 100vh;
+                display: flex;
+                align-items: center;
+                justify-content: center;
+                background: radial-gradient(circle at top, #08202c 0%, #030712 72%);
+                color: #f8fafc;
+                font-family: system-ui, -apple-system, sans-serif;
+                padding: 24px;
+              }
+              .card {
+                max-width: 380px;
+                width: 100%;
+                text-align: center;
+                padding: 30px 22px;
+                border-radius: 24px;
+                background: rgba(8, 19, 30, 0.92);
+                border: 1.5px solid rgba(52, 211, 153, 0.4);
+                box-shadow: 0 24px 60px rgba(0, 0, 0, 0.65);
+              }
+              .badge {
+                display: inline-block;
+                font-size: 10px;
+                font-weight: 800;
+                letter-spacing: 0.16em;
+                text-transform: uppercase;
+                color: #6ee7b7;
+                background: rgba(16, 185, 129, 0.15);
+                border: 1px solid rgba(52, 211, 153, 0.35);
+                border-radius: 999px;
+                padding: 5px 12px;
+                margin-bottom: 14px;
+              }
+              h1 { font-size: 21px; font-weight: 800; margin-bottom: 8px; }
+              p { font-size: 13px; color: #94a3b8; line-height: 1.55; margin-bottom: 22px; }
+              button {
+                border: none;
+                border-radius: 14px;
+                padding: 13px 24px;
+                width: 100%;
+                font-size: 14px;
+                font-weight: 800;
+                color: #041812;
+                background: linear-gradient(90deg, #d4af37, #34d399);
+              }
+            </style>
+            </head>
+            <body>
+              <div class="card">
+                <div class="badge">ASM Dynamic Studio</div>
+                <h1>No Internet Connection</h1>
+                <p>Study With Buddy could not connect right now. Turn on mobile data or Wi-Fi and tap retry.</p>
+                <button onclick="if (window.__SWBAndroid && window.__SWBAndroid.reloadApp) { window.__SWBAndroid.reloadApp(); } else { window.location.href='$APP_URL'; }">
+                  Retry Connection
+                </button>
+              </div>
+            </body>
+            </html>
+        """.trimIndent()
     }
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -89,9 +183,11 @@ class MainActivity : AppCompatActivity() {
         settings.allowFileAccess = true
         settings.allowContentAccess = true
         settings.javaScriptCanOpenWindowsAutomatically = true
+        settings.useWideViewPort = true
+        settings.loadWithOverviewMode = true
         settings.cacheMode = WebSettings.LOAD_DEFAULT
         settings.userAgentString =
-            settings.userAgentString.replace("; wv", "") + " SWB_NATIVE_APK/1.1"
+            settings.userAgentString.replace("; wv", "") + " SWB_NATIVE_APK/2.0"
 
         CookieManager.getInstance().setAcceptCookie(true)
         CookieManager.getInstance().setAcceptThirdPartyCookies(webView, true)
@@ -123,10 +219,33 @@ class MainActivity : AppCompatActivity() {
                 return true
             }
 
+            override fun onReceivedError(
+                view: WebView?,
+                request: WebResourceRequest?,
+                error: WebResourceError?
+            ) {
+                super.onReceivedError(view, request, error)
+                if (request?.isForMainFrame != true) return
+                val reqUrl = request.url?.toString() ?: ""
+                if (reqUrl.startsWith("data:") || isShowingOfflineFallback) return
+                isShowingOfflineFallback = true
+                view?.loadDataWithBaseURL(
+                    null,
+                    buildOfflineFallbackHtml(),
+                    "text/html",
+                    "UTF-8",
+                    null
+                )
+            }
+
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
-                injectNativeBridgeJs()
-                pushStepsToWeb(SwbNativeService.currentTodaySteps)
+                if (url?.startsWith("http") == true) {
+                    isShowingOfflineFallback = false
+                    injectNativeBridgeJs()
+                    pushStepsToWeb(SwbNativeService.currentTodaySteps)
+                    pushPermissionStatusToWeb()
+                }
             }
         }
 
@@ -174,7 +293,7 @@ class MainActivity : AppCompatActivity() {
     private fun setupBackNavigation() {
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
-                if (webView.canGoBack()) {
+                if (!isShowingOfflineFallback && webView.canGoBack()) {
                     webView.goBack()
                 } else {
                     moveTaskToBack(true)
@@ -190,7 +309,22 @@ class MainActivity : AppCompatActivity() {
             }));
         """.trimIndent()
         runOnUiThread {
-            if (::webView.isInitialized) {
+            if (::webView.isInitialized && !isShowingOfflineFallback) {
+                webView.evaluateJavascript(js, null)
+            }
+        }
+    }
+
+    private fun pushPermissionStatusToWeb() {
+        val overlayGranted = Settings.canDrawOverlays(this)
+        val usageGranted = hasUsageStatsPermission()
+        val js = """
+            window.dispatchEvent(new CustomEvent('swb-native-permissions-updated', {
+                detail: { overlay: $overlayGranted, usageStats: $usageGranted, timestamp: Date.now() }
+            }));
+        """.trimIndent()
+        runOnUiThread {
+            if (::webView.isInitialized && !isShowingOfflineFallback) {
                 webView.evaluateJavascript(js, null)
             }
         }
@@ -210,7 +344,7 @@ class MainActivity : AppCompatActivity() {
                 }));
             """.trimIndent()
             runOnUiThread {
-                if (::webView.isInitialized) {
+                if (::webView.isInitialized && !isShowingOfflineFallback) {
                     webView.evaluateJavascript(js, null)
                 }
             }
@@ -219,7 +353,7 @@ class MainActivity : AppCompatActivity() {
         SwbNativeService.onOverlayClosed = {
             val js = "window.dispatchEvent(new CustomEvent('swb-native-overlay-closed'));"
             runOnUiThread {
-                if (::webView.isInitialized) {
+                if (::webView.isInitialized && !isShowingOfflineFallback) {
                     webView.evaluateJavascript(js, null)
                 }
             }
@@ -229,7 +363,7 @@ class MainActivity : AppCompatActivity() {
             val safeCmd = JSONObject.quote(cmd)
             val js = "window.dispatchEvent(new CustomEvent('swb-live-timer-cmd', { detail: $safeCmd }));"
             runOnUiThread {
-                if (::webView.isInitialized) {
+                if (::webView.isInitialized && !isShowingOfflineFallback) {
                     webView.evaluateJavascript(js, null)
                 }
             }
@@ -252,7 +386,7 @@ class MainActivity : AppCompatActivity() {
                     isNativeApk: true,
                     isNativeDesktop: false,
                     platform: 'android',
-                    version: '1.1.0',
+                    version: '2.0.0',
                     floatingOverlay: {
                         isSupported: true,
                         hasPermission: function() { return native.hasOverlayPermission(); },
@@ -317,7 +451,7 @@ class MainActivity : AppCompatActivity() {
                         requestRuntime: function() { native.requestRuntimePermissions(); }
                     }
                 };
-                window.dispatchEvent(new CustomEvent('swb-native-bridge-ready', { detail: { version: '1.1.0' } }));
+                window.dispatchEvent(new CustomEvent('swb-native-bridge-ready', { detail: { version: '2.0.0' } }));
             })();
         """.trimIndent()
 
@@ -452,6 +586,16 @@ class MainActivity : AppCompatActivity() {
     inner class SwbJsBridge {
 
         @JavascriptInterface
+        fun reloadApp() {
+            runOnUiThread {
+                isShowingOfflineFallback = false
+                if (::webView.isInitialized) {
+                    webView.loadUrl(APP_URL)
+                }
+            }
+        }
+
+        @JavascriptInterface
         fun pinFloatingWidget(payloadJson: String): Boolean {
             if (!Settings.canDrawOverlays(this@MainActivity)) {
                 runOnUiThread { openOverlaySettings() }
@@ -565,6 +709,9 @@ class MainActivity : AppCompatActivity() {
         SwbNativeService.onBlockedAppDetected = null
         SwbNativeService.onOverlayClosed = null
         SwbNativeService.onOverlayCommand = null
+        if (::webView.isInitialized) {
+            webView.destroy()
+        }
         super.onDestroy()
     }
 }
